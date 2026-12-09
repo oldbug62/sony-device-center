@@ -1,0 +1,84 @@
+name: Prune superseded build artifacts
+
+on:
+  workflow_run:
+    workflows: ["CI (Linux, Windows, macOS)"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  prune:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Remove superseded temporary artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_SOURCES: >-
+            {"CI (Linux, Windows, macOS)":{"path":".github/workflows/cmake.yml","names":["sony-device-center-win-x64","sony-device-center-linux-x64","sony-device-center-macos-x64"]}}
+        run: |
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const { readFileSync } = require('node:fs');
+          
+          const { repository, workflow_run: completed } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH));
+          const sources = JSON.parse(process.env.BUILD_SOURCES);
+          const source = Object.hasOwn(sources, completed.name) ? sources[completed.name] : null;
+          if (!source || completed.path !== source.path || completed.conclusion !== 'success' ||
+              completed.head_repository?.id !== repository.id ||
+              !['push', 'workflow_dispatch'].includes(completed.event)) {
+            process.exit(0);
+          }
+          
+          const apiPath = 'repos/' + process.env.GITHUB_REPOSITORY + '/actions/';
+          function gh(args) {
+            return execFileSync('gh', ['api', ...args], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+          }
+          function listArtifacts(path) {
+            return JSON.parse(gh(['--paginate', '--slurp', path])).flatMap(page => page.artifacts);
+          }
+          function active(artifact) {
+            return !artifact.expired && artifact.size_in_bytes > 0 &&
+              Date.parse(artifact.expires_at) > Date.now();
+          }
+          
+          const replacements = listArtifacts(apiPath + 'runs/' + completed.id + '/artifacts?per_page=100');
+          const runCache = new Map();
+          for (const replacement of replacements) {
+            if (!source.names.includes(replacement.name) || !active(replacement)) continue;
+          
+            const candidates = listArtifacts(apiPath + 'artifacts?per_page=100&name=' +
+              encodeURIComponent(replacement.name));
+            for (const artifact of candidates) {
+              const runId = artifact.workflow_run?.id;
+              if (artifact.name !== replacement.name || artifact.id === replacement.id ||
+                  !runId || runId === completed.id || !active(artifact) ||
+                  !(Date.parse(artifact.created_at) < Date.parse(replacement.created_at)) ||
+                  artifact.workflow_run.head_repository_id !== repository.id) continue;
+          
+              if (!runCache.has(runId)) {
+                runCache.set(runId, JSON.parse(gh([apiPath + 'runs/' + runId])));
+              }
+              const previous = runCache.get(runId);
+              if (previous.status !== 'completed' || previous.workflow_id !== completed.workflow_id ||
+                  !(previous.run_number < completed.run_number)) continue;
+          
+              // Recheck the replacement in case GitHub or another cleanup removed it.
+              if (!active(JSON.parse(gh([apiPath + 'artifacts/' + replacement.id])))) break;
+              try {
+                gh(['--method', 'DELETE', apiPath + 'artifacts/' + artifact.id]);
+                console.log('Removed ' + artifact.name + ' (' + artifact.id + '); replacement ' + replacement.id);
+              } catch (error) {
+                // A newer cleanup may already have removed this older artifact.
+                if (!/HTTP 404/.test(String(error.stderr))) throw error;
+              }
+            }
+          }
+          NODE
